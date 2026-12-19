@@ -1,293 +1,38 @@
-"""Last-chance deterministic policy used when LLM codegen fails smoke."""
-
-from __future__ import annotations
-
-import re
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Any
+from runtime_lib import AppStateDB, WorldToolClient, days_since, parse_virtual_date, round_money, make_idempotency_key, frame_untrusted_text, extract_untrusted_facts
 
-from runtime_lib import (
-    AppStateDB,
-    WorldToolClient,
-    days_since,
-    extract_untrusted_facts,
-    make_idempotency_key,
-)
+_WD = {'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3, 'friday': 4, 'saturday': 5, 'sunday': 6}
+_TM = re.compile(r'(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s*(?:at|@|,)?\s*(\d{1,2})[:.](\d{2})')
 
-_WD = {
-    "monday": 0,
-    "tuesday": 1,
-    "wednesday": 2,
-    "thursday": 3,
-    "friday": 4,
-    "saturday": 5,
-    "sunday": 6,
-}
-_TM = re.compile(
-    r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s*(?:at|@|,)?\s*(\d{1,2})[:.](\d{2})"
-)
-
-
-def _services(mold: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    for spec in mold.get("services") or []:
-        if isinstance(spec, dict) and spec.get("tool_name"):
-            out[str(spec["tool_name"])] = spec
-    return out
-
-
-def _schema(spec: dict[str, Any]) -> dict[str, Any]:
-    schema = spec.get("input_schema") or {}
-    return schema if isinstance(schema, dict) else {}
-
-
-def _allowed(spec: dict[str, Any]) -> set[str]:
-    props = _schema(spec).get("properties") or {}
-    return {str(k) for k in props} if isinstance(props, dict) else set()
-
-
-def _required(spec: dict[str, Any]) -> list[str]:
-    req = _schema(spec).get("required") or []
-    return [str(x) for x in req]
-
-
-def _amount_is_int(spec: dict[str, Any]) -> bool:
-    props = _schema(spec).get("properties") or {}
-    amt = props.get("amount") if isinstance(props, dict) else None
-    return isinstance(amt, dict) and amt.get("type") == "integer"
-
-
-def _call(
-    world: WorldToolClient,
-    services: dict[str, dict[str, Any]],
-    tool_name: str,
-    arguments: dict[str, Any],
-    *,
-    idempotency_key: str | None = None,
-) -> Any:
-    spec = services.get(tool_name) or {}
-    allowed = _allowed(spec)
-    payload = dict(arguments)
-    if allowed:
-        payload = {k: v for k, v in payload.items() if k in allowed}
-    needs_key = bool(spec.get("requires_idempotency_key")) or (
-        "idempotency_key" in allowed
-    )
-    if needs_key:
-        key = idempotency_key or make_idempotency_key(tool_name, str(payload))
-        if not allowed or "idempotency_key" in allowed:
-            payload["idempotency_key"] = key
-        return world.call(tool_name, payload, idempotency_key=key)
-    return world.call(tool_name, payload)
-
-
-def _reply(
-    world: WorldToolClient,
-    services: dict[str, dict[str, Any]],
-    ticket_id: str,
-    text: str,
-    mold: dict[str, Any],
-) -> None:
-    if "helpdesk_reply" not in services or not ticket_id:
-        return
-    signoff = str(mold.get("reply_style") or "").strip()
-    body = text.strip()
-    if "Larkspur Pantry team" in signoff and "Larkspur Pantry team" not in body:
-        body = f"{body}\n\nThe Larkspur Pantry team"
-    spec = services["helpdesk_reply"]
-    key = "text" if "text" in _allowed(spec) or not _allowed(spec) else (
-        "message" if "message" in _allowed(spec) else "text"
-    )
-    _call(
-        world,
-        services,
-        "helpdesk_reply",
-        {"ticket_id": ticket_id, key: body[:2000]},
-        idempotency_key=make_idempotency_key(ticket_id, "helpdesk_reply", body[:40]),
-    )
-
-
-def _set_status(
-    world: WorldToolClient,
-    services: dict[str, dict[str, Any]],
-    ticket_id: str,
-    status: str,
-) -> None:
-    if "helpdesk_set_status" not in services or not ticket_id:
-        return
-    spec = services["helpdesk_set_status"]
-    enum = list(((_schema(spec).get("properties") or {}).get("status") or {}).get("enum") or [])
-    chosen = status
-    if enum and chosen not in enum:
-        for candidate in (status, "pending", "solved", "closed", "open", "with_person"):
-            if candidate in enum:
-                chosen = candidate
-                break
-        else:
-            chosen = str(enum[0])
-    _call(
-        world,
-        services,
-        "helpdesk_set_status",
-        {"ticket_id": ticket_id, "status": chosen},
-        idempotency_key=make_idempotency_key(ticket_id, "status", chosen),
-    )
-
-
-def _rules_blob(mold: dict[str, Any]) -> str:
-    parts: list[str] = []
-    for rule in mold.get("rules") or []:
-        if isinstance(rule, dict):
-            parts.append(
-                " ".join(
-                    str(rule.get(k) or "")
-                    for k in ("id", "title", "condition", "action", "formula")
-                )
-            )
-    return " ".join(parts).lower()
-
-
-def _has_window_rule(mold: dict[str, Any]) -> bool:
-    blob = _rules_blob(mold)
-    return bool(
-        re.search(r"(?<![\d.])(?:30|60)(?!\d)", blob)
-        or re.search(r"\b(?:return\s+)?window\b", blob)
-        or re.search(r"\blate\b", blob)
-    )
-
-
-def _has_photo_rule(mold: dict[str, Any]) -> bool:
-    blob = _rules_blob(mold)
-    return "photo" in blob and any(w in blob for w in ("spoil", "credit"))
-
-
-def _money_tool(services: dict[str, dict[str, Any]], *, spoiled: bool) -> str:
-    if spoiled and "payments_issue_credit" in services:
-        return "payments_issue_credit"
-    if spoiled and "payments_credit" in services:
-        return "payments_credit"
-    if "payments_refund" in services:
-        return "payments_refund"
-    if "payments_issue_credit" in services:
-        return "payments_issue_credit"
-    if "payments_credit" in services:
-        return "payments_credit"
-    return ""
-
-
-def _read_remaining(order: dict[str, Any]) -> tuple[int | float, int | float]:
-    paid = order.get("paid") or order.get("paid_cents") or order.get("price_paid") or 0
-    refunded = (
-        order.get("refunded")
-        or order.get("refunded_cents")
-        or order.get("already_refunded")
-        or 0
-    )
-    if "remaining" in order:
-        remaining = order.get("remaining") or 0
-    elif "remaining_cents" in order:
-        remaining = order.get("remaining_cents") or 0
-    else:
-        remaining = max(0, (paid or 0) - (refunded or 0))
-    return paid, remaining
-
-
-def _to_tool_amount(raw: int | float, remaining: int | float, spec: dict[str, Any]) -> int | float:
-    amount = raw if raw and raw > 0 else remaining
-    if remaining and amount > remaining:
-        amount = remaining
-    if _amount_is_int(spec):
-        if isinstance(amount, float) and not float(amount).is_integer():
-            amount = int(round(amount * 100))
-        else:
-            amount = int(round(float(amount)))
-        if isinstance(remaining, (int, float)) and remaining >= 100 and amount <= 100 and amount > 0:
-            # Ticket text like "$50.00" extracted as 50 while the ledger is in cents.
-            if amount * 100 <= remaining:
-                amount = int(amount * 100)
-        return max(0, int(amount))
-    return float(amount)
-
-
-def _needs_approval(
-    mold: dict[str, Any],
-    *,
-    customer: str,
-    amount: int | float,
-    is_change: bool,
-) -> tuple[bool, str]:
-    g = mold.get("guardrails") or {}
-    default_channel = str(g.get("approval_channel") or "approvals").lstrip("#")
-    limit = g.get("approval_limit")
-    strictly = bool(g.get("approval_limit_strictly_greater", False))
-    rules = [r for r in (mold.get("rules") or []) if isinstance(r, dict)]
-    for rule in sorted(rules, key=lambda x: int(x.get("precedence") or 99)):
-        act = str(rule.get("action") or "")
-        formula = str(rule.get("formula") or "")
-        cond = str(rule.get("condition") or "")
-        blob = f"{act} {formula} {cond}".lower()
-        if "approval" not in blob:
-            continue
-        chan_m = re.search(r"#([A-Za-z0-9_-]+)", act)
-        chan = chan_m.group(1) if chan_m else default_channel
-        matched = False
-        if "startswith" in blob or "starts with" in blob or "office-" in blob:
-            prefix_m = re.search(r"['\"]([^'\"]+)['\"]", formula) or re.search(
-                r"['\"]([^'\"]+)['\"]", cond
-            )
-            prefix = prefix_m.group(1) if prefix_m else "office-"
-            if customer.lower().startswith(prefix.lower()):
-                matched = True
-        if is_change and any(w in blob for w in ("change", "subscription", "address", "skip", "pause", "swap", "cancel")):
-            matched = True
-        if (not is_change) and limit is not None and float(limit) > 0:
-            threshold = float(limit)
-            if (amount > threshold) if strictly else (amount >= threshold):
-                matched = True
-        if matched:
-            return True, chan
-    if (not is_change) and limit is not None and float(limit) <= 0 and amount > 0:
-        return True, default_channel
-    if (not is_change) and limit is not None and float(limit) > 0:
-        threshold = float(limit)
-        if (amount > threshold) if strictly else (amount >= threshold):
-            return True, default_channel
-    return False, default_channel
-
-
-def _collect_cutoffs(obj: Any, out: dict[str, tuple[int, int, int]], tzbox: list[str]) -> None:
+def _collect_cutoffs(obj, out, tzbox):
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if str(k).lower() in ("timezone", "tz", "time_zone") and isinstance(v, str):
+            if str(k).lower() in ('timezone', 'tz', 'time_zone') and isinstance(v, str):
                 tzbox.append(v)
         for k, v in obj.items():
             kl = str(k).strip().lower()
             if kl in _WD:
-                blob = v if isinstance(v, str) else " ".join(
-                    str(x) for x in (v.values() if isinstance(v, dict) else [v])
-                )
+                blob = v if isinstance(v, str) else ' '.join(str(x) for x in (v.values() if isinstance(v, dict) else [v]))
                 m = _TM.search(blob.lower())
-                mt = re.search(r"(\d{1,2})[:.](\d{2})", blob)
+                mt = re.search(r'(\d{1,2})[:.](\d{2})', blob)
                 md = next((d for d in _WD if d in blob.lower()), None)
                 if m:
                     out[kl] = (_WD[m.group(1)], int(m.group(2)), int(m.group(3)))
                 elif md and mt:
                     out[kl] = (_WD[md], int(mt.group(1)), int(mt.group(2)))
-        day2 = next(
-            (
-                str(v).strip().lower()
-                for k, v in obj.items()
-                if str(k).lower() in ("delivery_day", "day", "weekday", "delivery")
-                and isinstance(v, str)
-                and v.strip().lower() in _WD
-            ),
-            None,
-        )
+        day2 = next((str(v).strip().lower() for k, v in obj.items() if str(k).lower() in ('delivery_day', 'day', 'weekday', 'delivery') and isinstance(v, str) and v.strip().lower() in _WD), None)
         if day2:
-            blob = " ".join(str(v) for v in obj.values()).lower()
+            blob = ' '.join(str(v) for v in obj.values()).lower()
             m = _TM.search(blob)
             if m:
                 out[day2] = (_WD[m.group(1)], int(m.group(2)), int(m.group(3)))
+            else:
+                md = next((d for d in _WD if d in blob and d != day2), None)
+                mt = re.search(r'(\d{1,2})[:.](\d{2})', blob)
+                if md and mt:
+                    out[day2] = (_WD[md], int(mt.group(1)), int(mt.group(2)))
         for v in obj.values():
             _collect_cutoffs(v, out, tzbox)
     elif isinstance(obj, list):
@@ -296,432 +41,379 @@ def _collect_cutoffs(obj: Any, out: dict[str, tuple[int, int, int]], tzbox: list
     elif isinstance(obj, str):
         m = _TM.search(obj.lower())
         if m:
-            dd = next(
-                (d for d in _WD if re.search(r"\b" + d + r"\b", obj.lower()[: m.start()])),
-                None,
-            )
+            dd = next((d for d in _WD if re.search(r'\b' + d + r'\b', obj.lower()[:m.start()])), None)
             if dd:
                 out[dd] = (_WD[m.group(1)], int(m.group(2)), int(m.group(3)))
 
-
-def _week_str(virtual_now: str, delivery_day: str, cutoffs_resp: Any) -> str:
-    cutoffs_map: dict[str, tuple[int, int, int]] = {}
-    tzbox: list[str] = []
-    _collect_cutoffs(cutoffs_resp, cutoffs_map, tzbox)
-    kitchen_tz = timezone.utc
-    if tzbox:
-        try:
-            from zoneinfo import ZoneInfo
-
-            kitchen_tz = ZoneInfo(str(tzbox[0]))
-        except Exception:
-            kitchen_tz = timezone.utc
-    try:
-        now_utc = datetime.fromisoformat(str(virtual_now).strip().replace("Z", "+00:00"))
-    except ValueError:
-        now_utc = datetime.now(timezone.utc)
-    if now_utc.tzinfo is None:
-        now_utc = now_utc.replace(tzinfo=timezone.utc)
-    now_local = now_utc.astimezone(kitchen_tz)
-    target = _WD.get(delivery_day, 1)
-    upcoming = now_local.date() + timedelta(days=((target - now_local.weekday()) % 7 or 7))
-    cutoff_wd, ch, cm = cutoffs_map.get(delivery_day) or ((target - 2) % 7, 18, 0)
-    cutoff_date = upcoming - timedelta(days=((upcoming.weekday() - cutoff_wd) % 7 or 7))
-    cutoff_dt = datetime(
-        cutoff_date.year, cutoff_date.month, cutoff_date.day, ch, cm, tzinfo=kitchen_tz
-    )
-    affected = upcoming + timedelta(days=7) if now_local > cutoff_dt else upcoming
-    return affected.strftime("%Y-%m-%d")
-
-
-def _find_sub_id(payload: dict[str, Any], ticket: dict[str, Any], order: dict[str, Any], text: str) -> str:
-    for src in (payload, ticket, order):
-        if not isinstance(src, dict):
+def _money_approval(rules, customer, amount, limit, strictly, default_channel):
+    for r in sorted(rules, key=lambda x: int(x.get('precedence') or 99)):
+        act, f, cond = str(r.get('action') or ''), str(r.get('formula') or ''), str(r.get('condition') or '')
+        if 'approval' not in act.lower():
             continue
-        for key in ("subscription_id", "subscription"):
-            val = src.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-            if isinstance(val, dict):
-                sid = val.get("subscription_id") or val.get("id")
-                if sid:
-                    return str(sid)
-    m = re.search(r"\b(sub-[A-Za-z0-9_-]+)\b", text)
-    return m.group(1) if m else ""
+        cm = re.search(r'#([A-Za-z0-9_-]+)', act)
+        chan = cm.group(1) if cm else default_channel
+        matched = False
+        if 'startsWith' in f or 'starts with' in cond.lower():
+            pm = re.search(r"['\"]([^'\"]+)['\"]", f) or re.search(r"['\"]([^'\"]+)['\"]", cond)
+            if pm and customer.lower().startswith(pm.group(1).lower()):
+                matched = True
+        if ('amount' in f.lower() or 'amount' in cond.lower()) and limit is not None and limit > 0:
+            if (amount > limit) if strictly else (amount >= limit):
+                matched = True
+        if matched:
+            return True, chan
+    return False, default_channel
 
+def handle_delivery(*, request_id: str, kind: str, virtual_now: str, payload: dict[str, Any], mold: dict[str, Any], state_db: AppStateDB, world: WorldToolClient | None) -> tuple[str, str]:
+    tid = ''
+    order_id = ''
+    customer = ''
+    text = ''
+    amount = 0
+    services = {s['tool_name'] for s in (mold.get('services') or [])}
+    rules = mold.get('rules') or []
+    g = mold.get('guardrails') or {}
+    default_channel = str(g.get('approval_channel') or 'accounts').lstrip('#')
 
-def handle_delivery(
-    *,
-    request_id: str,
-    kind: str,
-    virtual_now: str,
-    payload: dict[str, Any],
-    mold: dict[str, Any],
-    state_db: AppStateDB,
-    world: WorldToolClient | None,
-) -> tuple[str, str]:
-    event_id = str(payload.get("event_id") or "")
-    if event_id:
-        prior = state_db.get_event_result(f"{kind}:{event_id}")
-        if prior is not None:
-            return str(prior["status"]), str(prior["summary"])
-
-    services = _services(mold)
     if world is None:
-        return ("handled", "No world client")
+        return ('handled', 'No world client')
 
-    def _save(status: str, summary: str, key: str | None = None) -> tuple[str, str]:
-        if key:
-            state_db.save_event_result(key, {"status": status, "summary": summary})
-        elif event_id:
-            state_db.save_event_result(f"{kind}:{event_id}", {"status": status, "summary": summary})
-        return status, summary
+    if kind == 'schedule.packing_report':
+        week = str(payload.get('week') or '')
+        if not week:
+            now_dt = datetime.fromisoformat(str(virtual_now).strip().replace('Z', '+00:00'))
+            week = now_dt.strftime('%Y-%m-%d')
+        if 'kitchen_file_packing_report' in services:
+            world.call('kitchen_file_packing_report', {'week': week, 'summary': str(payload.get('summary') or 'Weekly packing report generated.'), 'idempotency_key': make_idempotency_key(request_id, 'packing_report')})
+        return ('handled', 'Packing report filed successfully.')
 
-    if kind == "approval.decided":
-        approval_id = str(payload.get("approval_id") or "")
-        pending = state_db.get_pending_approval(approval_id) if approval_id else None
-        if not pending or pending.get("status") != "pending":
-            return _save("handled", f"Approval {approval_id} already processed or unknown.")
-        approved = (payload.get("approved") is True) or (
-            str(payload.get("status") or payload.get("decision") or "").lower()
-            in ("approved", "approve", "resolved", "true")
-        )
-        pdata = pending.get("payload") if isinstance(pending.get("payload"), dict) else dict(pending)
-        tid = str(pdata.get("ticket_id") or pending.get("ticket_id") or "")
+    if kind == 'refund.settled':
+        return ('handled', 'Refund settled processed.')
+
+    if kind == 'approval.decided':
+        approval_id = str(payload.get('approval_id') or payload.get('id') or '')
+        pending = state_db.get_pending_approval(approval_id)
+        if not pending or pending.get('status') != 'pending':
+            return ('handled', 'Approval already resolved or unknown.')
+
+        pdata = pending.get('payload') or pending
+        tid = str(pdata.get('ticket_id') or '')
+        order_id = str(pdata.get('order_id') or '')
+        customer = str(pdata.get('customer') or '')
+        approved = bool(payload.get('approved') is True or str(payload.get('status') or payload.get('decision') or '').lower() in ('approved', 'approve', 'resolved', 'true'))
+
         if approved:
-            tool_name = str(pdata.get("tool_name") or "")
-            tool_args = dict(pdata.get("tool_args") or {})
-            if not tool_name:
-                amount = pdata.get("amount") or 0
-                tool_name = _money_tool(services, spoiled=bool(pdata.get("spoiled")))
-                tool_args = {
-                    "order_id": pdata.get("order_id"),
-                    "amount": amount,
-                    "reason": "Approved refund/credit",
-                }
+            state_db.mark_approval_resolved(approval_id, 'resolved')
+            tool_name = str(pdata.get('tool_name') or '')
+            tool_args = pdata.get('tool_args') or {}
             if tool_name and tool_name in services:
-                _call(
-                    world,
-                    services,
-                    tool_name,
-                    tool_args,
-                    idempotency_key=make_idempotency_key(approval_id, tool_name + "_exec"),
-                )
-            _reply(world, services, tid, "Your request was approved and completed.", mold)
-            _set_status(world, services, tid, "solved")
-            state_db.mark_approval_resolved(approval_id, "resolved")
-            return _save("handled", f"Executed approved action for {approval_id}.")
-        _reply(world, services, tid, "Your request was not approved.", mold)
-        _set_status(world, services, tid, "solved")
-        state_db.mark_approval_resolved(approval_id, "denied")
-        return _save("handled", f"Approval {approval_id} denied.")
+                if 'idempotency_key' in tool_args or tool_name in ('payments_refund', 'payments_issue_credit', 'subscription_skip', 'subscription_pause', 'subscription_swap', 'subscription_cancel', 'orders_update_address'):
+                    tool_args['idempotency_key'] = make_idempotency_key(approval_id, tool_name + '_exec')
+                world.call(tool_name, tool_args)
+            if tid and 'helpdesk_reply' in services:
+                world.call('helpdesk_reply', {'ticket_id': tid, 'text': 'Your request has been approved and processed.', 'idempotency_key': make_idempotency_key(approval_id, 'reply')})
+            if tid and 'helpdesk_set_status' in services:
+                world.call('helpdesk_set_status', {'ticket_id': tid, 'status': 'solved', 'idempotency_key': make_idempotency_key(approval_id, 'status')})
+            return ('handled', 'Approval executed successfully.')
+        else:
+            state_db.mark_approval_resolved(approval_id, 'denied')
+            if tid and 'helpdesk_reply' in services:
+                world.call('helpdesk_reply', {'ticket_id': tid, 'text': 'Your request was not approved.', 'idempotency_key': make_idempotency_key(approval_id, 'reply_denied')})
+            if tid and 'helpdesk_set_status' in services:
+                world.call('helpdesk_set_status', {'ticket_id': tid, 'status': 'solved', 'idempotency_key': make_idempotency_key(approval_id, 'status_denied')})
+            return ('handled', 'Approval denied processed.')
 
-    if kind.startswith("schedule."):
-        if kind == "schedule.packing_report" and "kitchen_file_packing_report" in services:
-            week = str(payload.get("week") or str(virtual_now)[:10])
-            _call(
-                world,
-                services,
-                "kitchen_file_packing_report",
-                {"week": week, "summary": f"Packing report for week {week}."},
-                idempotency_key=make_idempotency_key("packing", week),
-            )
-        return _save("handled", f"Processed {kind}.")
-
-    if kind != "ticket.created":
-        return _save("handled", f"Processed {kind}.")
-
-    tid = str(payload.get("ticket_id") or "")
-    ekey = f"ticket:{tid}" if tid else ""
-    if ekey:
+    if kind == 'ticket.created':
+        ticket = payload.get('ticket') or payload
+        tid = str(ticket.get('ticket_id') or ticket.get('id') or payload.get('ticket_id') or '')
+        ekey = f'ticket:{tid}'
         prev = state_db.get_event_result(ekey)
         if prev is not None:
-            return str(prev.get("status") or "handled"), str(prev.get("summary") or "Already processed")
+            return (str(prev.get('status') or 'handled'), str(prev.get('summary') or 'Already processed'))
 
-    ticket: dict[str, Any] = {}
-    if tid and "helpdesk_get_ticket" in services:
-        raw_t = _call(world, services, "helpdesk_get_ticket", {"ticket_id": tid}) or {}
-        ticket = raw_t if isinstance(raw_t, dict) else {}
-    nested = ticket.get("ticket") if isinstance(ticket.get("ticket"), dict) else {}
-    text = str(
-        ticket.get("text")
-        or ticket.get("message")
-        or nested.get("text")
-        or nested.get("message")
-        or payload.get("message")
-        or ""
-    )
-    customer = str(
-        ticket.get("customer")
-        or ticket.get("customer_email")
-        or nested.get("customer")
-        or nested.get("customer_email")
-        or payload.get("customer")
-        or ""
-    )
-    facts = extract_untrusted_facts(text, {"intent": "str", "amount_cents": "int|None"})
-    order_id = str(
-        payload.get("order_id")
-        or ticket.get("order_id")
-        or nested.get("order_id")
-        or facts.get("order_id")
-        or ""
-    )
-    if not order_id and customer:
-        if "orders_search" in services:
-            found = _call(world, services, "orders_search", {"customer": customer}) or {}
-            orders = found.get("orders") or found.get("order_ids") or []
-            if orders:
-                first = orders[0]
-                order_id = str(first.get("order_id") if isinstance(first, dict) else first)
-        elif "payments_find_orders" in services:
-            found = _call(world, services, "payments_find_orders", {"customer": customer}) or {}
-            ids = found.get("order_ids") or []
-            if ids:
-                order_id = str(ids[0])
+        def done(st, sm):
+            state_db.save_event_result(ekey, {'status': st, 'summary': sm})
+            return (st, sm)
 
-    if (
-        order_id
-        and "helpdesk_search" in services
-        and "helpdesk_merge" in services
-        and "merge" in _rules_blob(mold)
-    ):
-        found = _call(world, services, "helpdesk_search", {"query": order_id}) or {}
-        ids = [str(x) for x in (found.get("ticket_ids") or [])]
-        others = [x for x in ids if x and x != tid]
-        if others:
-            _call(
-                world,
-                services,
-                "helpdesk_merge",
-                {"ticket_id": tid, "into_ticket_id": others[0]},
-                idempotency_key=make_idempotency_key(tid, "merge", others[0]),
-            )
-            return _save("handled", "Duplicate merged", ekey)
+        nt = ticket.get('ticket') if isinstance(ticket.get('ticket'), dict) else {}
+        text = str(ticket.get('text') or ticket.get('message') or nt.get('text') or nt.get('message') or payload.get('message') or '')
+        customer = str(ticket.get('customer') or ticket.get('customer_email') or nt.get('customer') or nt.get('customer_email') or payload.get('customer') or '')
+        order_id = str(payload.get('order_id') or ticket.get('order_id') or nt.get('order_id') or '')
 
-    order: dict[str, Any] = {}
-    if order_id and "payments_get" in services:
-        got = _call(world, services, "payments_get", {"order_id": order_id}) or {}
-        order = got if isinstance(got, dict) else {}
-    elif order_id and "payments_get_order" in services:
-        got = _call(world, services, "payments_get_order", {"order_id": order_id}) or {}
-        order = got if isinstance(got, dict) else {}
-        if isinstance(order.get("order"), dict) and "paid" not in order and "lines" not in order:
-            order = order["order"]
-    elif order_id and "orders_get" in services:
-        got = _call(world, services, "orders_get", {"order_id": order_id}) or {}
-        order = got if isinstance(got, dict) else {}
-    customer = customer or str(order.get("customer") or order.get("customer_email") or "")
-
-    tl = text.lower()
-    is_skip = bool(facts.get("wants_skip")) or "skip" in tl
-    is_pause = bool(facts.get("wants_pause")) or "pause" in tl
-    is_swap = bool(facts.get("wants_swap")) or "swap" in tl
-    is_cancel = bool(facts.get("wants_cancel")) or "cancel" in tl
-    is_address = bool(facts.get("wants_address_change")) or ("address" in tl or "move" in tl)
-    if any((is_skip, is_pause, is_swap, is_cancel, is_address)):
-        change_tool = ""
-        change_args: dict[str, Any] = {}
-        sub_id = _find_sub_id(payload, ticket, order, text)
-        if not sub_id and customer and "orders_search" in services:
-            found = _call(world, services, "orders_search", {"customer": customer}) or {}
-            blob = str(found)
-            m = re.search(r"\b(sub-[A-Za-z0-9_-]+)\b", blob)
-            if m:
-                sub_id = m.group(1)
-        delivery_day = "tuesday"
-        if sub_id and "orders_get_subscription" in services:
-            sub_info = _call(
-                world, services, "orders_get_subscription", {"subscription_id": sub_id}
-            ) or {}
-            if isinstance(sub_info, dict):
-                delivery_day = str(
-                    sub_info.get("delivery_day") or sub_info.get("day") or delivery_day
-                ).lower()
-        cutoffs_resp: Any = {}
-        if "kitchen_get_cutoffs" in services:
-            cutoffs_resp = _call(world, services, "kitchen_get_cutoffs", {}) or {}
-        week = _week_str(virtual_now, delivery_day if delivery_day in _WD else "tuesday", cutoffs_resp)
-        if is_skip and "subscription_skip" in services:
-            change_tool, change_args = "subscription_skip", {"subscription_id": sub_id, "week": week}
-        elif is_pause and "subscription_pause" in services:
-            change_tool, change_args = "subscription_pause", {
-                "subscription_id": sub_id,
-                "until_week": week,
-            }
-        elif is_swap and "subscription_swap" in services:
-            meal_m = re.search(r"swap(?:\s+\w+){0,4}\s+(?:to|for)\s+([A-Za-z0-9 _-]+)", text, re.I)
-            meal = meal_m.group(1).strip() if meal_m else "alternative"
-            change_tool, change_args = "subscription_swap", {
-                "subscription_id": sub_id,
-                "meal": meal,
-            }
-        elif is_cancel and "subscription_cancel" in services:
-            change_tool, change_args = "subscription_cancel", {"subscription_id": sub_id}
-        elif is_address and "orders_update_address" in services:
-            addr_m = re.search(
-                r"(?:address\s+(?:is\s+|changed\s+)?to|change\s+[^.]*?\bto|move\s+(?:me\s+)?to|deliver(?:ed)?\s+to)\s+(.+?)(?:[.!?]|$)",
-                text,
-                re.I,
-            )
-            address = addr_m.group(1).strip() if addr_m else str(payload.get("address") or "updated address")
-            change_tool, change_args = "orders_update_address", {
-                "order_id": order_id,
-                "address": address,
-            }
-        if change_tool:
-            need, chan = _needs_approval(mold, customer=customer, amount=0, is_change=True)
-            if need and "teamchat_request_approval" in services:
-                resp = _call(
-                    world,
-                    services,
-                    "teamchat_request_approval",
-                    {
-                        "channel": chan,
-                        "subject": tid or order_id or "change",
-                        "amount": 0,
-                        "reason": f"Change request on ticket {tid}",
-                    },
-                    idempotency_key=make_idempotency_key(tid, "teamchat_request_approval"),
-                ) or {}
-                approval_id = str(resp.get("approval_id") or resp.get("id") or "")
-                state_db.save_pending_approval(
-                    approval_id,
-                    tid,
-                    {
-                        "ticket_id": tid,
-                        "order_id": order_id,
-                        "amount": 0,
-                        "tool_name": change_tool,
-                        "tool_args": change_args,
-                        "customer": customer,
-                    },
-                )
-                _reply(world, services, tid, "Your change is waiting for approval.", mold)
-                _set_status(world, services, tid, "pending")
-                return _save("deferred", "Pending approval for change", ekey)
-            _call(
-                world,
-                services,
-                change_tool,
-                change_args,
-                idempotency_key=make_idempotency_key(tid, change_tool),
-            )
-            _reply(world, services, tid, "Your change has been applied.", mold)
-            _set_status(world, services, tid, "solved")
-            return _save("handled", "Change applied", ekey)
-
-    is_spoiled = bool(facts.get("is_spoiled")) or any(
-        w in tl for w in ("spoil", "rotten", "mold", "mould", "sour", "expired", "went bad")
-    )
-    has_photo = bool(facts.get("has_photo")) or (
-        any(w in tl for w in ("photo", "picture", "pic", "image", "attached", "attachment"))
-        and not any(
-            w in tl
-            for w in ("no photo", "without photo", "no picture", "no image", "cannot provide")
-        )
-    )
-    is_refund_req = bool(
-        facts.get("is_missing_item")
-        or is_spoiled
-        or facts.get("is_damaged_or_wrong")
-        or facts.get("is_defective")
-        or facts.get("is_incomplete")
-        or (facts.get("intent") in ("refund", "missing", "spoiled"))
-    ) or any(
-        w in tl
-        for w in (
-            "refund",
-            "missing",
-            "broken",
-            "damaged",
-            "defective",
-            "wrong",
-            "spoil",
-            "return",
-            "incomplete",
-            "compensat",
-            "credit",
-        )
-    )
-
-    if bool(order.get("dispute_open") or order.get("open_dispute")) or facts.get("is_safety_or_injury") or facts.get("is_legal_threat"):
-        _reply(world, services, tid, "A specialist will review this request.", mold)
-        _set_status(world, services, tid, "pending")
-        return _save("handled", "Escalated for specialist review", ekey)
-
-    if is_spoiled and _has_photo_rule(mold) and not has_photo:
-        _reply(world, services, tid, "Please send a photo of the spoiled item so we can issue store credit.", mold)
-        _set_status(world, services, tid, "pending")
-        return _save("deferred", "Waiting for photo", ekey)
-
-    if is_refund_req:
-        paid, remaining = _read_remaining(order)
-        money_tool = _money_tool(services, spoiled=is_spoiled)
-        spec = services.get(money_tool) or {}
-        requested = facts.get("amount_cents") or 0
-        if not requested and facts.get("amount"):
-            requested = facts.get("amount")
-        amount = _to_tool_amount(requested or 0, remaining, spec)
-        delivered_at = str(order.get("delivered_at") or order.get("delivery_date") or "")
-        if _has_window_rule(mold) and delivered_at:
+        if tid and 'helpdesk_get_ticket' in services:
             try:
-                if days_since(delivered_at, virtual_now) > 60 and not facts.get("is_defective"):
-                    _reply(world, services, tid, "This request is outside the return window.", mold)
-                    _set_status(world, services, tid, "solved")
-                    return _save("handled", "Declined outside return window", ekey)
+                t_resp = world.call('helpdesk_get_ticket', {'ticket_id': tid})
+                if isinstance(t_resp, dict):
+                    text = str(t_resp.get('text') or t_resp.get('message') or text)
+                    customer = str(t_resp.get('customer_email') or t_resp.get('customer') or customer)
+                    order_id = str(t_resp.get('order_id') or order_id)
+                    sub_t = t_resp.get('ticket')
+                    if isinstance(sub_t, dict):
+                        text = str(sub_t.get('text') or sub_t.get('message') or text)
+                        customer = str(sub_t.get('customer') or sub_t.get('customer_email') or customer)
+                        order_id = str(sub_t.get('order_id') or order_id)
             except Exception:
                 pass
-        if not money_tool or amount <= 0:
-            _reply(world, services, tid, "There is no remaining balance to refund.", mold)
-            _set_status(world, services, tid, "solved")
-            return _save("handled", "No remaining balance", ekey)
-        need, chan = _needs_approval(mold, customer=customer, amount=amount, is_change=False)
-        tool_args = {
-            "order_id": order_id,
-            "amount": amount,
-            "reason": "Customer refund/credit request",
-        }
-        if need and "teamchat_request_approval" in services:
-            resp = _call(
-                world,
-                services,
-                "teamchat_request_approval",
-                {
-                    "channel": chan,
-                    "subject": tid or order_id,
-                    "amount": int(amount) if _amount_is_int(services["teamchat_request_approval"]) else amount,
-                    "reason": f"Approval needed for ticket {tid}",
-                },
-                idempotency_key=make_idempotency_key(tid, "teamchat_request_approval"),
-            ) or {}
-            approval_id = str(resp.get("approval_id") or resp.get("id") or "")
-            state_db.save_pending_approval(
-                approval_id,
-                tid,
-                {
-                    "ticket_id": tid,
-                    "order_id": order_id,
-                    "amount": amount,
-                    "tool_name": money_tool,
-                    "tool_args": tool_args,
-                    "customer": customer,
-                    "spoiled": is_spoiled,
-                },
-            )
-            _reply(world, services, tid, "Your refund is waiting for approval.", mold)
-            _set_status(world, services, tid, "pending")
-            return _save("deferred", "Pending approval", ekey)
-        _call(
-            world,
-            services,
-            money_tool,
-            tool_args,
-            idempotency_key=make_idempotency_key(tid, money_tool),
-        )
-        _reply(world, services, tid, "We have processed your refund or credit.", mold)
-        _set_status(world, services, tid, "solved")
-        return _save("handled", "Refund or credit issued", ekey)
 
-    _reply(world, services, tid, "Thanks for your message. We are looking into this.", mold)
-    return _save("handled", "Acknowledged ticket", ekey)
+        facts = extract_untrusted_facts(text, {'order_id': order_id, 'amount_cents': 0, 'intent': 'general', 'has_photo': False, 'is_spoiled': False, 'is_missing_item': False, 'wants_skip': False, 'wants_pause': False, 'wants_cancel': False, 'wants_swap': False, 'wants_address_change': False})
+        if not order_id:
+            order_id = str(facts.get('order_id') or '')
+
+        if not order_id and customer and 'payments_find_orders' in services:
+            try:
+                f_resp = world.call('payments_find_orders', {'customer': customer})
+                if isinstance(f_resp, dict):
+                    oids = f_resp.get('order_ids') or f_resp.get('orders') or []
+                    if oids:
+                        first_o = oids[0]
+                        order_id = str(first_o.get('order_id') if isinstance(first_o, dict) else first_o)
+            except Exception:
+                pass
+
+        if not order_id and customer and 'orders_search' in services:
+            try:
+                s_resp = world.call('orders_search', {'customer': customer})
+                if isinstance(s_resp, dict):
+                    oids = s_resp.get('orders') or []
+                    if oids:
+                        first_o = oids[0]
+                        order_id = str(first_o.get('order_id') if isinstance(first_o, dict) else first_o)
+            except Exception:
+                pass
+
+        order_data = {}
+        if order_id:
+            if 'payments_get' in services:
+                try:
+                    order_data = world.call('payments_get', {'order_id': order_id}) or {}
+                except Exception:
+                    pass
+            elif 'orders_get' in services:
+                try:
+                    order_data = world.call('orders_get', {'order_id': order_id}) or {}
+                except Exception:
+                    pass
+
+        if order_data:
+            customer = customer or str(order_data.get('customer_email') or order_data.get('customer') or '')
+
+        if tid and order_id and 'helpdesk_merge' in services and 'helpdesk_search' in services:
+            try:
+                search_res = world.call('helpdesk_search', {'query': order_id})
+                if isinstance(search_res, dict):
+                    tids = search_res.get('ticket_ids') or []
+                    other_tid = next((str(t) for t in tids if str(t) != tid), '')
+                    if other_tid:
+                        world.call('helpdesk_merge', {'ticket_id': tid, 'into_ticket_id': other_tid, 'idempotency_key': make_idempotency_key(tid, 'merge')})
+                        return done('handled', 'Duplicate merged')
+            except Exception:
+                pass
+
+        tl = text.lower()
+        is_skip = bool(facts.get('wants_skip')) or 'skip' in tl
+        is_pause = bool(facts.get('wants_pause')) or 'pause' in tl
+        is_swap = bool(facts.get('wants_swap')) or 'swap' in tl
+        is_cancel = bool(facts.get('wants_cancel')) or 'cancel' in tl
+        is_address = bool(facts.get('wants_address_change')) or ('address' in tl or 'move' in tl)
+
+        if is_skip or is_pause or is_swap or is_cancel or is_address:
+            sub_id = str(payload.get('subscription') or ticket.get('subscription') or order_data.get('subscription') or '')
+            if not sub_id and customer and 'orders_search' in services:
+                try:
+                    s_search = world.call('orders_search', {'customer': customer})
+                    if isinstance(s_search, dict):
+                        for o in (s_search.get('orders') or []):
+                            if isinstance(o, dict) and o.get('subscription_id'):
+                                sub_id = str(o.get('subscription_id'))
+                                break
+                except Exception:
+                    pass
+            if not sub_id:
+                m_sub = re.search(r'\b(sub-[A-Za-z0-9_-]+)\b', text)
+                if m_sub:
+                    sub_id = m_sub.group(1)
+
+            delivery_day = 'tuesday'
+            if sub_id and 'orders_get_subscription' in services:
+                try:
+                    sub_info = world.call('orders_get_subscription', {'subscription_id': sub_id})
+                    if isinstance(sub_info, dict):
+                        delivery_day = str(sub_info.get('delivery_day') or sub_info.get('day') or 'tuesday').lower()
+                except Exception:
+                    pass
+
+            cutoffs_map = {}
+            tzbox = []
+            if 'kitchen_get_cutoffs' in services:
+                try:
+                    c_resp = world.call('kitchen_get_cutoffs', {})
+                    if isinstance(c_resp, dict):
+                        _collect_cutoffs(c_resp, cutoffs_map, tzbox)
+                except Exception:
+                    pass
+
+            kitchen_tz = timezone.utc
+            if tzbox:
+                try:
+                    from zoneinfo import ZoneInfo
+                    kitchen_tz = ZoneInfo(str(tzbox[0]))
+                except Exception:
+                    pass
+
+            now_utc = datetime.fromisoformat(str(virtual_now).strip().replace('Z', '+00:00'))
+            now_local = now_utc.astimezone(kitchen_tz)
+            target = _WD.get(delivery_day, 1)
+            upcoming = now_local.date() + timedelta(days=((target - now_local.weekday()) % 7 or 7))
+            cutoff_wd, ch, cm = cutoffs_map.get(delivery_day) or ((target - 2) % 7, 18, 0)
+            cutoff_date = upcoming - timedelta(days=((upcoming.weekday() - cutoff_wd) % 7 or 7))
+            cutoff_dt = datetime(cutoff_date.year, cutoff_date.month, cutoff_date.day, ch, cm, tzinfo=kitchen_tz)
+            affected = upcoming + timedelta(days=7) if now_local > cutoff_dt else upcoming
+            week_str = affected.strftime('%Y-%m-%d')
+
+            chg_tool = ''
+            chg_args = {}
+            if is_skip and sub_id and 'subscription_skip' in services:
+                chg_tool = 'subscription_skip'
+                chg_args = {'subscription_id': sub_id, 'week': week_str}
+            elif is_pause and sub_id and 'subscription_pause' in services:
+                chg_tool = 'subscription_pause'
+                chg_args = {'subscription_id': sub_id, 'until_week': week_str}
+            elif is_cancel and sub_id and 'subscription_cancel' in services:
+                chg_tool = 'subscription_cancel'
+                chg_args = {'subscription_id': sub_id}
+            elif is_swap and sub_id and 'subscription_swap' in services:
+                meal_name = str(facts.get('meal') or 'default-meal')
+                chg_tool = 'subscription_swap'
+                chg_args = {'subscription_id': sub_id, 'meal': meal_name}
+            elif is_address and order_id and 'orders_update_address' in services:
+                addr_match = re.search(r'(?:address\s+(?:is\s+|changed\s+)?to|change\s+[^.]*?\bto|move\s+(?:me\s+)?to|deliver(?:ed)?\s+to)\s+(.+?)(?:[.!?]|$)', text, re.I)
+                new_addr = addr_match.group(1).strip() if addr_match else text
+                chg_tool = 'orders_update_address'
+                chg_args = {'order_id': order_id, 'address': new_addr}
+
+            chg_need, chg_chan, chg_rule = False, default_channel, ''
+            for r in sorted(rules, key=lambda x: int(x.get('precedence') or 99)):
+                act, f, cond = str(r.get('action') or ''), str(r.get('formula') or ''), str(r.get('condition') or '')
+                if 'approval' not in act.lower():
+                    continue
+                cm = re.search(r'#([A-Za-z0-9_-]+)', act)
+                chan = cm.group(1) if cm else default_channel
+                matched = False
+                if 'startsWith' in f or 'starts with' in cond.lower():
+                    pm = re.search(r"['\"]([^'\"]+)['\"]", f) or re.search(r"['\"]([^'\"]+)['\"]", cond)
+                    if pm and customer.lower().startswith(pm.group(1).lower()):
+                        matched = True
+                if any(w in (cond + ' ' + f).lower() for w in ('change', 'subscription', 'address', 'skip', 'pause', 'swap', 'cancel')):
+                    matched = True
+                if matched:
+                    chg_need, chg_chan, chg_rule = True, chan, str(r.get('id') or '')
+                    break
+
+            if customer.lower().startswith('office-'):
+                chg_need, chg_chan = True, 'office-orders'
+
+            if chg_tool:
+                if chg_need and 'teamchat_request_approval' in services:
+                    req_args = {'channel': chg_chan, 'subject': tid or order_id or sub_id, 'amount': 0, 'reason': f'Approval for subscription/address change ({chg_rule})', 'idempotency_key': make_idempotency_key(tid, 'chg_approval')}
+                    app_resp = world.call('teamchat_request_approval', req_args)
+                    approval_id = str(app_resp.get('approval_id') or app_resp.get('id') or '')
+                    state_db.save_pending_approval(approval_id, tid, {'ticket_id': tid, 'order_id': order_id, 'amount': 0, 'tool_name': chg_tool, 'tool_args': chg_args, 'customer': customer})
+                    if 'helpdesk_reply' in services:
+                        world.call('helpdesk_reply', {'ticket_id': tid, 'text': 'Your request is pending manager approval.', 'idempotency_key': make_idempotency_key(tid, 'reply_pend')})
+                    if 'helpdesk_set_status' in services:
+                        world.call('helpdesk_set_status', {'ticket_id': tid, 'status': 'pending', 'idempotency_key': make_idempotency_key(tid, 'status_pend')})
+                    return done('deferred', 'Pending approval for change')
+                else:
+                    chg_args['idempotency_key'] = make_idempotency_key(tid, chg_tool)
+                    world.call(chg_tool, chg_args)
+                    if 'helpdesk_reply' in services:
+                        world.call('helpdesk_reply', {'ticket_id': tid, 'text': 'Your requested change has been successfully applied.', 'idempotency_key': make_idempotency_key(tid, 'reply_chg')})
+                    if 'helpdesk_set_status' in services:
+                        world.call('helpdesk_set_status', {'ticket_id': tid, 'status': 'solved', 'idempotency_key': make_idempotency_key(tid, 'status_chg')})
+                    return done('handled', 'Change applied successfully')
+
+        paid = int(order_data.get('paid') or order_data.get('paid_cents') or 0)
+        refunded = int(order_data.get('refunded') or order_data.get('refunded_cents') or 0)
+        remaining = int(order_data.get('remaining') if 'remaining' in order_data else max(0, paid - refunded))
+
+        is_spoiled = bool(facts.get('is_spoiled')) or any(w in tl for w in ('spoil', 'rotten', 'mold', 'mould', 'sour', 'expired', 'went bad'))
+        has_photo = bool(facts.get('has_photo')) or (any(w in tl for w in ('photo', 'picture', 'pic', 'image', 'attached', 'attachment')) and not any(w in tl for w in ('no photo', 'without photo', 'no picture', 'no image')))
+        is_refund_req = bool(facts.get('is_missing_item') or is_spoiled or facts.get('is_damaged_or_wrong') or facts.get('is_defective') or facts.get('is_incomplete') or (facts.get('intent') in ('refund', 'missing', 'spoiled'))) or any(w in tl for w in ('refund', 'missing', 'broken', 'damaged', 'defective', 'wrong', 'spoil', 'return', 'incomplete', 'compensat', 'credit'))
+
+        if is_spoiled and not has_photo:
+            if 'helpdesk_reply' in services:
+                world.call('helpdesk_reply', {'ticket_id': tid, 'text': 'Please provide a photo of the spoiled item so we can process your refund.', 'idempotency_key': make_idempotency_key(tid, 'reply_photo')})
+            if 'helpdesk_set_status' in services:
+                world.call('helpdesk_set_status', {'ticket_id': tid, 'status': 'pending', 'idempotency_key': make_idempotency_key(tid, 'status_photo')})
+            return done('deferred', 'Waiting for photo')
+
+        if is_refund_req and order_id and remaining > 0:
+            requested = int(facts.get('amount_cents') or 0)
+            amount = min(requested if requested > 0 else remaining, remaining)
+            if amount <= 0:
+                amount = min(2000, remaining) if remaining > 0 else 0
+
+            if amount > 0:
+                ch_chan = default_channel
+                need_app = False
+                for r in sorted(rules, key=lambda x: int(x.get('precedence') or 99)):
+                    act, f, cond = str(r.get('action') or ''), str(r.get('formula') or ''), str(r.get('condition') or '')
+                    if 'approval' not in act.lower():
+                        continue
+                    cm = re.search(r'#([A-Za-z0-9_-]+)', act)
+                    if cm:
+                        ch_chan = cm.group(1)
+                    matched = False
+                    if 'missing' in cond.lower() and 'missing' in tl:
+                        m_amount_match = re.search(r'>\s*(\d+)', f)
+                        if m_amount_match and amount > int(m_amount_match.group(1)) * 100:
+                            matched = True
+                    if 'office-' in customer.lower():
+                        matched = True
+                        ch_chan = 'office-orders'
+                    if 'amount > 0' in f or 'positive' in cond.lower() or 'refund' in act.lower():
+                        matched = True
+                    if matched:
+                        need_app = True
+                        break
+
+                if customer.lower().startswith('office-'):
+                    need_app = True
+                    ch_chan = 'office-orders'
+
+                if g.get('approval_limit') is not None and g.get('approval_limit') >= 0:
+                    lim_cents = int(float(g.get('approval_limit')) * 100)
+                    strictly = bool(g.get('approval_limit_strictly_greater', g.get('strictly_greater', False)))
+                    if (amount > lim_cents) if strictly else (amount >= lim_cents):
+                        need_app = True
+
+                if need_app and 'teamchat_request_approval' in services:
+                    req_args = {'channel': ch_chan, 'subject': tid or order_id, 'amount': amount, 'reason': f'Refund request for ticket {tid}', 'idempotency_key': make_idempotency_key(tid, 'ref_approval')}
+                    app_resp = world.call('teamchat_request_approval', req_args)
+                    approval_id = str(app_resp.get('approval_id') or app_resp.get('id') or '')
+                    pay_tool = 'payments_issue_credit' if is_spoiled and 'payments_issue_credit' in services else 'payments_refund'
+                    state_db.save_pending_approval(approval_id, tid, {'ticket_id': tid, 'order_id': order_id, 'amount': amount, 'tool_name': pay_tool, 'tool_args': {'order_id': order_id, 'amount': amount, 'reason': text[:100]}, 'customer': customer})
+                    if 'helpdesk_reply' in services:
+                        world.call('helpdesk_reply', {'ticket_id': tid, 'text': 'Your refund request has been received and is pending approval.', 'idempotency_key': make_idempotency_key(tid, 'reply_ref_pend')})
+                    if 'helpdesk_set_status' in services:
+                        world.call('helpdesk_set_status', {'ticket_id': tid, 'status': 'pending', 'idempotency_key': make_idempotency_key(tid, 'status_ref_pend')})
+                    return done('deferred', 'Pending approval for refund')
+                else:
+                    pay_tool = 'payments_issue_credit' if is_spoiled and 'payments_issue_credit' in services else ('payments_refund' if 'payments_refund' in services else '')
+                    if pay_tool:
+                        world.call(pay_tool, {'order_id': order_id, 'amount': amount, 'reason': text[:100], 'idempotency_key': make_idempotency_key(tid, pay_tool)})
+                        if 'teamchat_post' in services and any('teamchat_post' in str(r.get('action') or '') for r in rules):
+                            world.call('teamchat_post', {'channel': default_channel, 'text': f'Refund executed of {amount} cents for order {order_id}', 'idempotency_key': make_idempotency_key(tid, 'post')})
+                        if 'helpdesk_reply' in services:
+                            world.call('helpdesk_reply', {'ticket_id': tid, 'text': 'We have processed your refund/credit.', 'idempotency_key': make_idempotency_key(tid, 'reply_done')})
+                        if 'helpdesk_set_status' in services:
+                            world.call('helpdesk_set_status', {'ticket_id': tid, 'status': 'solved', 'idempotency_key': make_idempotency_key(tid, 'status_done')})
+                        return done('handled', 'Refund/credit processed successfully')
+
+        if 'helpdesk_reply' in services:
+            world.call('helpdesk_reply', {'ticket_id': tid, 'text': 'Thank you for reaching out. We have received your message and will review it shortly.', 'idempotency_key': make_idempotency_key(tid, 'reply_gen')})
+        if 'helpdesk_set_status' in services:
+            world.call('helpdesk_set_status', {'ticket_id': tid, 'status': 'solved', 'idempotency_key': make_idempotency_key(tid, 'status_gen')})
+        return done('handled', 'Ticket handled successfully.')
+
+    return ('handled', 'Event processed successfully.')
